@@ -26,6 +26,10 @@ export const config = {
   seedTestAccounts: (process.env.SEED_TEST_ACCOUNTS ?? 'true') !== 'false',
   chatRetentionDays: Number(process.env.CHAT_RETENTION_DAYS) || 30,
   matchmakingBotFillSeconds: Number(process.env.MATCHMAKING_BOT_FILL_SECONDS) || 20,
+  /** length of the synchronized pre-match cinematic (0 disables it) */
+  introSeconds: process.env.INTRO_SECONDS !== undefined && process.env.INTRO_SECONDS !== '' ? Number(process.env.INTRO_SECONDS) : 28,
+  /** team introductions + countdown before control is given */
+  countdownSeconds: process.env.COUNTDOWN_SECONDS ? Number(process.env.COUNTDOWN_SECONDS) : 5,
   corsOrigin: process.env.CORS_ORIGIN || '*',
   clientDist: path.join(ROOT, 'client', 'dist'),
 };

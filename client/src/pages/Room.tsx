@@ -9,6 +9,12 @@ import { ReportModal, type ReportTarget } from '../components/ReportModal';
 import { ResultsView, type ResultData } from '../components/ResultsView';
 import { GameView, type Transport } from '../game/GameView';
 import { sfx } from '../game/audio';
+import { lazy, Suspense } from 'react';
+import type { StageInfo } from '../game3d/Game3DView';
+// the 3D engine (three.js) is loaded only when a match or lobby needs it
+const Game3DView = lazy(() => import('../game3d/Game3DView').then((m) => ({ default: m.Game3DView })));
+const LobbyStage = lazy(() => import('../game3d/LobbyStage').then((m) => ({ default: m.LobbyStage })));
+import { loadSettings, saveSettings } from '../game3d/settings';
 
 interface RoomState {
   code: string;
@@ -16,13 +22,22 @@ interface RoomState {
   mode: string;
   hostId: string;
   settings: { difficulty: Difficulty; maxPerTeam: number; voice: boolean; publicChat: boolean };
-  status: 'lobby' | 'countdown' | 'playing' | 'finished';
+  status: 'lobby' | 'intro' | 'countdown' | 'playing' | 'finished';
   countdown: number;
+  serverNow: number;
+  introStartedAt: number;
+  introEndsAt: number;
+  introSeed: number;
+  countdownEndsAt: number;
+  countdownStartedAt: number;
+  skipped: string[];
   players: { id: string; userId: number | null; name: string; avatar: AvatarT; team: TeamId; isBot: boolean; ready: boolean; connected: boolean }[];
   result: ResultData | null;
   teamNames: Record<TeamId, string>;
   limits: { min: number; max: number };
 }
+
+const inMatchEarly = (s: string) => s === 'intro' || s === 'countdown';
 
 /** Team Selection (lobby) + online gameplay + results for a room */
 export default function Room() {
@@ -37,10 +52,24 @@ export default function Room() {
   const snap = useRef<Snapshot | null>(null);
   const events = useRef<GameEvent[]>([]);
   const [msgs, setMsgs] = useState<ChatMsg[]>([]);
+  const [view, setView] = useState(() => loadSettings().view);
+  const clockOffset = useRef(0);
+  const roomRef = useRef<RoomState | null>(null);
+  const [endHold, setEndHold] = useState(false);
+  const [skipped, setSkipped] = useState(false);
 
   useEffect(() => {
     if (!socket || !connected) return;
     const onState = (s: RoomState) => {
+      clockOffset.current = s.serverNow - Date.now();
+      const prev = roomRef.current?.status;
+      roomRef.current = s;
+      if (s.status === 'finished' && prev === 'playing') {
+        // let the victory / defeat sequence play before the results screen
+        setEndHold(true);
+        setTimeout(() => setEndHold(false), 5200);
+      }
+      if (s.status === 'intro' && prev !== 'intro') setSkipped(false);
       setRoom(s);
       if (s.status === 'countdown') setCountdown(Math.ceil(s.countdown / 1000));
       if (s.status === 'lobby') snap.current = null;
@@ -56,7 +85,11 @@ export default function Room() {
     socket.on('room:kicked', onKicked);
     emit(socket, 'room:join', { code }).then((r) => {
       if (!r.ok) setErr(r.error);
-      else setRoom(r.room);
+      else {
+        clockOffset.current = r.room.serverNow - Date.now();
+        roomRef.current = r.room;
+        setRoom(r.room);
+      }
     });
     return () => {
       socket.off('room:state', onState);
@@ -131,7 +164,7 @@ export default function Room() {
   );
 
   const voiceDock = (
-    <div className={`voice-dock ${room.status === 'playing' ? 'in-game' : ''}`}>
+    <div className={`voice-dock ${room.status === 'playing' || inMatchEarly(room.status) ? 'in-game' : ''}`}>
       <VoicePanel enabled={room.settings.voice} onReport={(n) => openReport(n, undefined, 'inappropriate_voice')} />
     </div>
   );
@@ -143,7 +176,97 @@ export default function Room() {
     </>
   );
 
-  // ---------------------------------------------------------- in-game
+  const getStage = (): StageInfo => {
+    const r = roomRef.current!;
+    const now = Date.now() + clockOffset.current;
+    if (r.status === 'intro') return { stage: 'intro', time: (now - r.introStartedAt) / 1000, countdownLeft: 99 };
+    if (r.status === 'countdown') return { stage: 'countdown', time: (now - r.countdownStartedAt) / 1000, countdownLeft: Math.max(0, (r.countdownEndsAt - now) / 1000) };
+    if (r.status === 'finished' || snap.current?.phase === 'ended') return { stage: 'ended', time: 0, countdownLeft: 0 };
+    return { stage: 'playing', time: 0, countdownLeft: 0 };
+  };
+  const switchView = (v: '2d' | '3d') => {
+    saveSettings({ ...loadSettings(), view: v });
+    setView(v);
+  };
+  const inMatch = room.status === 'intro' || room.status === 'countdown' || room.status === 'playing' || (room.status === 'finished' && endHold);
+  const gameButtons = (
+    <>
+      <button className="icon-btn" title="إبلاغ عن لاعب" onClick={() => openReport()}>
+        ⚑
+      </button>
+      <button
+        className="icon-btn"
+        title="مغادرة المباراة"
+        onClick={() => {
+          if (confirm('مغادرة المباراة؟ سيلعب الكمبيوتر بدلاً عنك.')) nav('/menu');
+        }}
+      >
+        🚪
+      </button>
+    </>
+  );
+
+  // ---------------------------------------------------------- 3D match (intro → team intro → play → finale)
+  if (inMatch && me && view === '3d') {
+    return wrap(
+      <div className="play-page">
+        <Suspense fallback={<div className="center-page">…جارِ تحميل الحارة</div>}>
+        <Game3DView
+          difficulty={room.settings.difficulty}
+          roster={room.players.map((p) => ({ id: p.id, name: p.name, team: p.team, avatar: p.avatar }))}
+          myId={myId}
+          viewTeam={me.team}
+          introSeed={room.introSeed}
+          getStage={getStage}
+          getSnapshot={() => snap.current}
+          drainEvents={() => events.current.splice(0)}
+          transport={transport}
+          inputHz={30}
+          skipWaiting={skipped}
+          onSkipIntro={() => {
+            setSkipped(true);
+            sfx.stopMusic();
+            socket?.emit('room:skipIntro');
+          }}
+          onSwitchTo2D={() => switchView('2d')}
+          topRight={gameButtons}
+        >
+          <div className="game-side">
+            <ChatPanel msgs={msgs} compact allowRoom={room.settings.publicChat} onReport={(n, id) => openReport(n, id)} />
+          </div>
+        </Game3DView>
+        </Suspense>
+      </div>,
+    );
+  }
+
+  // ---------------------------------------------------------- classic 2D (intro is skipped visually)
+  if ((room.status === 'intro' || room.status === 'countdown') && me && view === '2d') {
+    return wrap(
+      <div className="page center-page">
+        <div className="countdown-overlay">
+          <div className="countdown-num">{room.status === 'countdown' ? countdown || 'يلا!' : '🎬'}</div>
+          <div>{room.status === 'intro' ? 'اللاعبون يشاهدون مقدمة المباراة…' : 'استعدوا!'}</div>
+          {room.status === 'intro' && !skipped && (
+            <button
+              className="btn"
+              onClick={() => {
+                setSkipped(true);
+                socket?.emit('room:skipIntro');
+              }}
+            >
+              تخطي المقدمة
+            </button>
+          )}
+          <button className="btn ghost small" onClick={() => switchView('3d')}>
+            العرض ثلاثي الأبعاد
+          </button>
+        </div>
+      </div>,
+    );
+  }
+
+  // ---------------------------------------------------------- in-game (classic 2D)
   if (room.status === 'playing' && me) {
     return wrap(
       <div className="play-page">
@@ -157,18 +280,10 @@ export default function Room() {
           viewTeam={me.team}
           topRight={
             <>
-              <button className="icon-btn" title="إبلاغ عن لاعب" onClick={() => openReport()}>
-                ⚑
+              <button className="icon-btn" title="العرض ثلاثي الأبعاد" onClick={() => switchView('3d')}>
+                3D
               </button>
-              <button
-                className="icon-btn"
-                title="مغادرة المباراة"
-                onClick={() => {
-                  if (confirm('مغادرة المباراة؟ سيلعب الكمبيوتر بدلاً عنك.')) nav('/menu');
-                }}
-              >
-                🚪
-              </button>
+              {gameButtons}
             </>
           }
         >
@@ -237,10 +352,15 @@ export default function Room() {
         </div>
       </div>
 
-      {room.status === 'countdown' && (
-        <div className="countdown-overlay">
-          <div className="countdown-num">{countdown || 'يلا!'}</div>
-          <div>استعدوا… الطباشير جاهز والسيفونات مرصوصة</div>
+      {view === '3d' && (
+        <div className="lobby-stage-wrap">
+          <Suspense fallback={<div className="lobby-stage" />}>
+            <LobbyStage players={room.players} meId={myId} />
+          </Suspense>
+          <div className="stage-legend">
+            <span style={{ color: TEAM_COLORS.A.light }}>{room.teamNames.A}</span>
+            <span style={{ color: TEAM_COLORS.B.light }}>{room.teamNames.B}</span>
+          </div>
         </div>
       )}
 

@@ -38,7 +38,7 @@ const emit = (s: Socket, ev: string, data?: unknown) => new Promise<any>((res) =
 
 before(async () => {
   proc = spawn(process.execPath, ['--import', 'tsx', 'server/src/index.ts'], {
-    env: { ...process.env, MATCHMAKING_BOT_FILL_SECONDS: '3', PORT: String(PORT), DB_FILE: path.join(tmp, 'test.db'), ADMIN_PASSWORD: 'adminpass', AUTH_SECRET: 'test-secret-1234567890' },
+    env: { ...process.env, MATCHMAKING_BOT_FILL_SECONDS: '3', INTRO_SECONDS: '30', COUNTDOWN_SECONDS: '1', PORT: String(PORT), DB_FILE: path.join(tmp, 'test.db'), ADMIN_PASSWORD: 'adminpass', AUTH_SECRET: 'test-secret-1234567890' },
     stdio: ['ignore', 'pipe', 'inherit'],
   });
   await new Promise<void>((res) => proc.stdout!.on('data', (d) => String(d).includes('server ready') && res()));
@@ -145,7 +145,23 @@ test('full online flow', { timeout: 300_000 }, async () => {
   const getSnapHost = autoplay(host, hostId);
   autoplay(guestS, guestId);
   const over = new Promise<any>((res) => host.once('game:over', res));
+  const states: string[] = [];
+  host.on('room:state', (st: any) => states.push(st.status));
+  const introState = new Promise<any>((res) => host.on('room:state', (st: any) => st.status === 'intro' && res(st)));
   assert.equal((await emit(host, 'room:start')).ok, true);
+  // synchronized cinematic intro: server timestamps + shared seed
+  const intro = await introState;
+  assert.ok(intro.introEndsAt - intro.introStartedAt === 30_000 && intro.introSeed > 0 && intro.serverNow > 0);
+  assert.equal(await emit(host, 'game:action', { type: 'jump' }).then((r) => r.ok), false, 'no control during the intro');
+  // one player skipping does not start the match for everyone…
+  await emit(host, 'room:skipIntro');
+  await new Promise((r) => setTimeout(r, 300));
+  assert.ok(!states.includes('countdown'), 'still waiting for the other player');
+  // …but when every human skipped, everybody moves on together
+  const countdownSnap = new Promise<any>((res) => guestS.once('game:snap', res));
+  await emit(guestS, 'room:skipIntro');
+  const cs = await countdownSnap;
+  assert.equal(cs.phase, 'throwing', 'lineup snapshot is sent during the countdown');
   // client cannot act for someone else or cheat a result
   const result = await over;
   assert.ok(result.winner === 'A' || result.winner === 'B');
@@ -214,6 +230,7 @@ test('matchmaking fills with bots and starts a match', { timeout: 60_000 }, asyn
   assert.equal((await emit(s, 'mm:join', { difficulty: 'easy' })).ok, true);
   const f = await found;
   assert.ok(f.code);
+  s.on('room:state', (st) => st.status === 'intro' && s.emit('room:skipIntro'));
   const state = await new Promise<any>((res) => s.on('room:state', (st) => st.status === 'playing' && res(st)));
   assert.equal(state.players.length, 4);
   assert.equal(state.players.filter((p: any) => p.isBot).length, 3);

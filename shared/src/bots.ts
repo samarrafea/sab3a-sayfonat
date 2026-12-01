@@ -32,7 +32,7 @@ function mem(game: Game, p: PlayerState): BotMemory {
   return m;
 }
 
-function steer(game: Game, p: PlayerState, tx: number, ty: number, avoid: { x: number; y: number } = { x: 0, y: 0 }, aim?: { x: number; y: number }) {
+function steer(game: Game, p: PlayerState, tx: number, ty: number, avoid: { x: number; y: number } = { x: 0, y: 0 }, aim?: { x: number; y: number }, sprint?: boolean) {
   let dx = tx - p.x;
   let dy = ty - p.y;
   const d = Math.hypot(dx, dy);
@@ -45,7 +45,10 @@ function steer(game: Game, p: PlayerState, tx: number, ty: number, avoid: { x: n
   }
   dx += avoid.x;
   dy += avoid.y;
-  game.setInput(p.id, { mx: dx, my: dy, ax: aim?.x ?? tx, ay: aim?.y ?? ty });
+  // sprint for long runs or when danger is close (and the stamina allows it)
+  const far = d > 260 && p.stamina > 45;
+  const danger = Math.hypot(avoid.x, avoid.y) > 0.6;
+  game.setInput(p.id, { mx: dx, my: dy, ax: aim?.x ?? tx, ay: aim?.y ?? ty, sprint: sprint ?? (far || danger) });
 }
 
 export function runBots(game: Game, h: number) {
@@ -98,6 +101,8 @@ function threatAvoid(game: Game, p: PlayerState) {
         out.y += py * 2.2;
         const m = mem(game, p);
         if (tca < 0.16 && game.rng() < 0.05 * m.aimSkill) game.action(p.id, { type: 'catch' });
+        // or jump over it at the last moment
+        else if (tca < 0.2 && tca > 0.08 && game.rng() < 0.06 * m.aimSkill) game.action(p.id, { type: 'jump' });
       }
     }
   }

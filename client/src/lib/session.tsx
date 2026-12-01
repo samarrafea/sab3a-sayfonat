@@ -86,7 +86,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       const n = await api<{ notices: { id: number; action: string; reason: string }[] }>('/me/notices');
       if (n.notices.length) {
         const w = n.notices[0];
-        setNotice({ kind: 'warning', text: `⚠️ ${w.action === 'warn' ? 'تحذير من الإدارة' : 'تنبيه'}: ${w.reason ?? ''}` });
+        setNotice({ kind: 'warning', text: `⚠️ ${w.action === 'warn' ? 'تحذير من الإدارة' : 'تنبيه'}: ${w.reason || 'يرجى الالتزام بقواعد اللعب النظيف.'}` });
         for (const x of n.notices) api(`/me/notices/${x.id}/ack`, { method: 'POST', body: {} }).catch(() => {});
       }
     } catch (e: any) {

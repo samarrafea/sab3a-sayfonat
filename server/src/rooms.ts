@@ -55,8 +55,13 @@ export interface Room {
   hostId: string;
   settings: RoomSettings;
   players: RoomPlayer[];
-  status: 'lobby' | 'countdown' | 'playing' | 'finished';
+  status: 'lobby' | 'intro' | 'countdown' | 'playing' | 'finished';
   countdownEnds: number;
+  introStartedAt: number;
+  introEndsAt: number;
+  introSeed: number;
+  skipped: Set<string>;
+  phaseTimer: NodeJS.Timeout | null;
   game: Game | null;
   matchId: number | null;
   startedAt: number;
@@ -125,6 +130,14 @@ export class RoomManager {
       settings: room.settings,
       status: room.status,
       countdown: room.status === 'countdown' ? Math.max(0, room.countdownEnds - now()) : 0,
+      // absolute server timestamps so every client plays the intro in sync
+      serverNow: now(),
+      introStartedAt: room.introStartedAt,
+      introEndsAt: room.introEndsAt,
+      introSeed: room.introSeed,
+      countdownEndsAt: room.countdownEnds,
+      countdownStartedAt: room.countdownEnds ? room.countdownEnds - config.countdownSeconds * 1000 : 0,
+      skipped: [...room.skipped],
       players: room.players.map((p) => ({
         id: p.id, userId: p.userId, name: p.name, avatar: p.avatar, team: p.team, isBot: p.isBot, ready: p.ready, connected: p.connected,
       })),
@@ -159,6 +172,11 @@ export class RoomManager {
       players: [],
       status: 'lobby',
       countdownEnds: 0,
+      introStartedAt: 0,
+      introEndsAt: 0,
+      introSeed: 0,
+      skipped: new Set(),
+      phaseTimer: null,
       game: null,
       matchId: null,
       startedAt: 0,
@@ -247,7 +265,7 @@ export class RoomManager {
     socket.leave(`${room.code}:A`);
     socket.leave(`${room.code}:B`);
     if (!p) return;
-    if (room.status === 'playing' || room.status === 'countdown') {
+    if (room.status === 'playing' || room.status === 'countdown' || room.status === 'intro') {
       // keep the slot — a bot takes over until (if) the player returns
       p.connected = false;
       p.socketId = null;
@@ -279,6 +297,7 @@ export class RoomManager {
 
   private destroy(room: Room) {
     if (room.loop) clearInterval(room.loop);
+    if (room.phaseTimer) clearTimeout(room.phaseTimer);
     if (room.game && room.status === 'playing') this.finish(room, true);
     this.rooms.delete(room.code);
   }
@@ -398,21 +417,41 @@ export class RoomManager {
     if (err) return { ok: false, error: err };
     const notReady = r.room.players.filter((p) => !p.isBot && !p.ready && p.id !== r.player.id);
     if (notReady.length) return { ok: false, error: `بانتظار جاهزية: ${notReady.map((p) => p.name).join('، ')}` };
-    this.beginCountdown(r.room, 3);
+    this.startSequence(r.room);
     return { ok: true };
   }
 
-  private beginCountdown(room: Room, seconds: number) {
-    room.status = 'countdown';
-    room.countdownEnds = now() + seconds * 1000;
+  /** lobby → synchronized cinematic intro → team introductions/countdown → match */
+  private startSequence(room: Room) {
     room.result = null;
+    room.skipped = new Set();
+    if (config.introSeconds <= 0) return this.beginCountdown(room);
+    room.status = 'intro';
+    room.introStartedAt = now();
+    room.introEndsAt = room.introStartedAt + config.introSeconds * 1000;
+    room.introSeed = Math.floor(Math.random() * 1e9);
     this.broadcastRoom(room);
-    setTimeout(() => {
-      if (this.rooms.get(room.code) === room && room.status === 'countdown') this.launch(room);
-    }, seconds * 1000);
+    room.phaseTimer = setTimeout(() => {
+      if (this.rooms.get(room.code) === room && room.status === 'intro') this.beginCountdown(room);
+    }, config.introSeconds * 1000);
   }
 
-  private launch(room: Room) {
+  /** A player skipped the intro locally. When every connected human skipped, start early for everyone together. */
+  skipIntro(socket: Socket) {
+    const r = this.ref(socket);
+    if (!r || r.room.status !== 'intro') return { ok: false };
+    r.room.skipped.add(r.player.id);
+    const humans = r.room.players.filter((p) => !p.isBot && p.connected);
+    if (humans.every((p) => r.room.skipped.has(p.id))) {
+      if (r.room.phaseTimer) clearTimeout(r.room.phaseTimer);
+      this.beginCountdown(r.room);
+    } else this.broadcastRoom(r.room);
+    return { ok: true };
+  }
+
+  private beginCountdown(room: Room) {
+    const seconds = config.countdownSeconds;
+    // the match state exists from now on (players see the lineup), but the clock starts at launch
     const seed = Math.floor(Math.random() * 2 ** 31);
     const firstTeam: TeamId = Math.random() < 0.5 ? 'A' : 'B';
     room.game = new Game(
@@ -421,6 +460,23 @@ export class RoomManager {
       seed,
     );
     for (const p of room.players) if (!p.isBot && !p.connected) room.game.player(p.id)!.connected = false;
+    room.game.drainEvents();
+    room.status = 'countdown';
+    room.countdownEnds = now() + seconds * 1000;
+    this.broadcastRoom(room);
+    for (const team of ['A', 'B'] as TeamId[]) {
+      this.io.to(`${room.code}:${team}`).emit('game:snap', this.compactSnap(room.game.snapshot(team)));
+    }
+    room.phaseTimer = setTimeout(() => {
+      if (this.rooms.get(room.code) === room && room.status === 'countdown') this.launch(room);
+    }, seconds * 1000);
+  }
+
+  private launch(room: Room) {
+    const seed = room.game!.seed;
+    // re-announce the opening turn now that play really starts
+    const turn = room.game!.turn;
+    if (turn) room.game!.events.push({ type: 'turn', team: turn.team, playerId: turn.playerId });
     const info = db
       .prepare('INSERT INTO matches (room_code, mode, difficulty, seed, started_at, team_names) VALUES (?, ?, ?, ?, ?, ?)')
       .run(room.code, room.mode, room.settings.difficulty, seed, now(), JSON.stringify(DEFAULT_TEAM_NAMES));
@@ -460,9 +516,12 @@ export class RoomManager {
     s.ball.x = r(s.ball.x);
     s.ball.y = r(s.ball.y);
     s.ball.z = Math.round(s.ball.z * 100) / 100;
+    s.ball.h = r(s.ball.h);
     for (const p of s.players) {
       p.x = r(p.x);
       p.y = r(p.y);
+      p.z = r(p.z);
+      p.stamina = Math.round(p.stamina);
       p.vx = r(p.vx);
       p.vy = r(p.vy);
       p.facing = Math.round(p.facing * 100) / 100;
@@ -555,13 +614,20 @@ export class RoomManager {
     }
     if ((s.inCount = (s.inCount ?? 0) + 1) > 90) return;
     if (!data || typeof data !== 'object') return;
-    r.room.game.setInput(r.player.id, { mx: Number(data.mx), my: Number(data.my), ax: Number(data.ax), ay: Number(data.ay) });
+    r.room.game.setInput(r.player.id, {
+      mx: Number(data.mx),
+      my: Number(data.my),
+      ax: Number(data.ax),
+      ay: Number(data.ay),
+      sprint: data.sprint === true,
+      charging: data.charging === true,
+    });
   }
 
   action(socket: Socket, a: GameAction) {
     const r = this.ref(socket);
     if (!r || r.room.status !== 'playing' || !r.room.game) return { ok: false, error: 'لا توجد مباراة' };
-    if (!a || typeof a !== 'object' || !['throw', 'pass', 'hide', 'catch'].includes((a as any).type)) return { ok: false, error: 'bad action' };
+    if (!a || typeof a !== 'object' || !['throw', 'pass', 'hide', 'catch', 'jump'].includes((a as any).type)) return { ok: false, error: 'bad action' };
     // the server never trusts the client for anything but intent — the engine validates everything
     const clean: GameAction =
       a.type === 'throw'
@@ -740,7 +806,7 @@ export class RoomManager {
     while (this.teamCount(room, 'B') < target) this.addBot(room, 'B');
     for (const p of room.players) p.ready = true;
     for (const q of group) this.io.to(q.socketId).emit('mm:found', { code: room.code });
-    this.beginCountdown(room, 5);
+    this.startSequence(room);
   }
 
   private housekeeping() {
@@ -793,6 +859,7 @@ export class RoomManager {
     socket.on('room:remove', wrap((o) => this.hostRemove(socket, o?.playerId)));
     socket.on('room:start', wrap(() => this.start(socket)));
     socket.on('room:rematch', wrap(() => this.rematch(socket)));
+    socket.on('room:skipIntro', wrap(() => this.skipIntro(socket)));
     socket.on('game:input', (d) => this.input(socket, d));
     socket.on('game:action', wrap((a) => this.action(socket, a)));
     socket.on('chat:send', wrap((d) => this.chat(socket, d)));

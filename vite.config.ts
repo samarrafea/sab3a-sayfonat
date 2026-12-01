@@ -16,5 +16,5 @@ export default defineConfig({
       '/socket.io': { target: API, ws: true },
     },
   },
-  build: { outDir: path.resolve(__dirname, 'client/dist'), emptyOutDir: true },
+  build: { outDir: path.resolve(__dirname, 'client/dist'), emptyOutDir: true, chunkSizeWarningLimit: 700 },
 });

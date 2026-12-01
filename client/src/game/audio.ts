@@ -201,6 +201,138 @@ class Sfx {
   stopAmbience() {
     this.ambience?.stop();
   }
+
+  /** chalk scraping on rough asphalt — short filtered noise grains */
+  chalk(intensity = 1) {
+    const ctx = this.ensure();
+    if (!ctx || this.muted) return;
+    this.noise(0.07 + Math.random() * 0.05, 0.05 * intensity, 'bandpass', 2600 + Math.random() * 1800, 0, 4, (Math.random() - 0.5) * 0.3);
+    this.noise(0.05, 0.03 * intensity, 'highpass', 5000, 0.02, 1);
+  }
+
+  /** soft vocal-ish murmur of kids gathering */
+  chatter() {
+    const ctx = this.ensure();
+    if (!ctx || this.muted) return;
+    for (let i = 0; i < 3; i++) this.noise(0.14, 0.03, 'bandpass', 600 + Math.random() * 900, i * 0.16, 7, (Math.random() - 0.5) * 1.2);
+  }
+
+  // ------------------------------------------------------------ music
+  private plucks = new Map<number, AudioBuffer>();
+  private musicNodes: AudioScheduledSourceNode[] = [];
+  private musicGain: GainNode | null = null;
+
+  /** Karplus–Strong plucked string (an oud-like timbre), cached per pitch. */
+  private pluckBuffer(freq: number) {
+    const key = Math.round(freq * 10);
+    const hit = this.plucks.get(key);
+    if (hit) return hit;
+    const ctx = this.ctx!;
+    const sr = ctx.sampleRate;
+    const len = Math.floor(sr * 1.8);
+    const buf = ctx.createBuffer(1, len, sr);
+    const d = buf.getChannelData(0);
+    const period = Math.max(2, Math.round(sr / freq));
+    const ring = new Float32Array(period);
+    for (let i = 0; i < period; i++) ring[i] = Math.random() * 2 - 1;
+    let idx = 0;
+    for (let i = 0; i < len; i++) {
+      const next = (idx + 1) % period;
+      const v = (ring[idx] + ring[next]) * 0.5 * 0.996;
+      d[i] = ring[idx];
+      ring[idx] = v;
+      idx = next;
+    }
+    this.plucks.set(key, buf);
+    return buf;
+  }
+
+  /**
+   * A gentle nostalgic phrase in maqam Bayati on D (with its neutral second),
+   * plucked and lightly accompanied by a frame drum. `offset` lets late joiners
+   * start mid-way so everybody hears the same moment.
+   */
+  startIntroMusic(offset = 0, length = 28) {
+    const ctx = this.ensure();
+    if (!ctx) return;
+    this.stopMusic();
+    const g = ctx.createGain();
+    g.gain.value = 0.55;
+    g.connect(this.master!);
+    this.musicGain = g;
+    const D = 146.83;
+    // Bayati: D, E½♭, F, G, A, B♭, C, D  (E half-flat ≈ 3/4 tone above D)
+    const scale = [0, 1.5, 3, 5, 7, 8, 10, 12, 13.5, 15];
+    const f = (deg: number, oct = 0) => D * Math.pow(2, (scale[deg] + oct * 12) / 12);
+    // [time, degree, octave, gain]
+    const phrase: [number, number, number, number][] = [
+      [0.0, 4, 0, 0.5], [0.6, 3, 0, 0.4], [1.0, 2, 0, 0.45], [1.6, 1, 0, 0.4], [2.4, 0, 0, 0.55],
+      [3.6, 2, 0, 0.4], [4.0, 3, 0, 0.4], [4.4, 4, 0, 0.5], [5.2, 5, 0, 0.45], [5.6, 4, 0, 0.4], [6.4, 3, 0, 0.5],
+      [7.6, 4, 0, 0.45], [8.0, 6, 0, 0.45], [8.4, 5, 0, 0.4], [8.8, 4, 0, 0.45], [9.6, 2, 0, 0.4], [10.0, 1, 0, 0.4], [10.8, 0, 0, 0.55],
+    ];
+    const notes: [number, number, number][] = [];
+    for (let rep = 0; rep * 12 < length; rep++) {
+      for (const [t, deg, oct, gain] of phrase) notes.push([rep * 12 + t, f(deg, oct + (rep === 1 ? 1 : 0) * (deg < 3 ? 1 : 0)), gain]);
+      // drone on the tonic
+      notes.push([rep * 12, D / 2, 0.35]);
+      notes.push([rep * 12 + 6, D / 2, 0.3]);
+    }
+    const now = ctx.currentTime;
+    for (const [t, freq, gain] of notes) {
+      if (t < offset - 0.05 || t > length) continue;
+      const src = ctx.createBufferSource();
+      src.buffer = this.pluckBuffer(freq);
+      const ng = ctx.createGain();
+      ng.gain.value = gain * 0.6;
+      src.connect(ng).connect(g);
+      src.start(now + (t - offset));
+      this.musicNodes.push(src);
+    }
+    // frame drum (دف) from the title onwards: dum . tak tak
+    for (let t = 20; t < length; t += 1.2) {
+      if (t < offset) continue;
+      this.drum(now + (t - offset), 90, 0.35);
+      this.drum(now + (t - offset) + 0.6, 220, 0.15);
+      this.drum(now + (t - offset) + 0.9, 220, 0.12);
+    }
+    // fade out at the end
+    g.gain.setValueAtTime(0.55, now + Math.max(0, length - offset - 1.5));
+    g.gain.linearRampToValueAtTime(0.0001, now + Math.max(0.1, length - offset));
+  }
+
+  private drum(at: number, freq: number, gain: number) {
+    const ctx = this.ctx!;
+    const o = ctx.createOscillator();
+    const gn = ctx.createGain();
+    o.frequency.setValueAtTime(freq, at);
+    o.frequency.exponentialRampToValueAtTime(freq * 0.5, at + 0.15);
+    gn.gain.setValueAtTime(0.0001, at);
+    gn.gain.exponentialRampToValueAtTime(gain, at + 0.005);
+    gn.gain.exponentialRampToValueAtTime(0.0001, at + 0.25);
+    o.connect(gn).connect(this.musicGain!);
+    o.start(at);
+    o.stop(at + 0.3);
+    this.musicNodes.push(o);
+  }
+
+  stopMusic() {
+    for (const n of this.musicNodes) {
+      try {
+        n.stop();
+      } catch {}
+    }
+    this.musicNodes = [];
+    this.musicGain?.disconnect();
+    this.musicGain = null;
+  }
+
+  /** a rising sting for team introductions / match start */
+  sting() {
+    const ctx = this.ensure();
+    if (!ctx || this.muted) return;
+    [293.66, 349.23, 440, 587.33].forEach((f, i) => this.tone(f, 0.5, 'triangle', 0.12, i * 0.07));
+    this.noise(0.6, 0.08, 'highpass', 3000, 0, 1, 0, 9000);
+  }
 }
 
 export const sfx = new Sfx();

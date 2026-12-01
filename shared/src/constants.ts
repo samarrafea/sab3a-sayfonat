@@ -41,8 +41,8 @@ export const SQUARES: { id: number; x: number; y: number }[] = (() => {
   return out;
 })();
 
-/** The stacked caps stand in front of the chalk grid. */
-export const STACK = { x: 1000, y: GRID_TOP_Y + (SQUARE + SQUARE_GAP) };
+/** The seven caps are stacked inside the head square (the top square). */
+export const STACK = { x: GRID_CX, y: GRID_TOP_Y };
 
 export const DIFFICULTY: Record<
   Difficulty,
@@ -58,7 +58,22 @@ export const SPEED = {
   rebuilder: 235,
   carrying: 195,
   throwerSlide: 160,
+  sprintMult: 1.35,
 };
+
+/** Vertical motion (world units; 1 unit ≈ 2 cm). */
+export const JUMP = {
+  velocity: 390,
+  gravity: 1500,
+  cooldown: 0.55,
+  bodyHeight: 66, // a kid is ~1.3 m tall
+  /** height of a flat attack throw above the ground (thigh height — jump to dodge) */
+  attackHeight: 18,
+  /** extra apex height of a lobbed pass */
+  passArc: 120,
+};
+
+export const STAMINA = { max: 100, drain: 30, regen: 16, minToSprint: 15 };
 
 export const PHYS = {
   rollFriction: 300, // u/s^2 linear deceleration for ground ball

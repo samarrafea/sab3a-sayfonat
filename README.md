@@ -2,6 +2,15 @@
 
 A browser-based multiplayer version of the Iraqi street game from the 1990s:
 seven stacked soda caps, a green tennis ball, white chalk, and a neighbourhood street (الدربونة).
+
+The game is presented as a **third-person 3D action game** built with three.js:
+* jointed, animated kids
+* a follow camera with an optional first-person view
+* sprinting, jumping, wind-up throws and catches
+* a synchronized ~28-second in-engine cinematic intro before every match, followed by team introductions
+* victory and defeat sequences
+
+The original 2D top-down view is kept as a **classic mode** (the settings menu or the "3D" button).
 Play locally on one device, or online with friends (private room codes) or strangers (public rooms and matchmaking).
 It includes team text chat, team voice chat, a reporting system, and an admin moderation dashboard.
 
@@ -43,11 +52,11 @@ npm run dev
 npm test
 ```
 
-There are 12 tests:
+There are 13 tests.
 
-* **Engine** (`tests/engine.test.ts`): 36 bots-only matches across all difficulties, the throw/miss/turn rules, the hit → prison rule, catch/intercept, the hidden-ball trick (including the check that the server hides the holder from the other team), the secret hand-off, and cap placement → win.
+* **Engine** (`tests/engine.test.ts`): 36 bots-only matches across all difficulties, the throw/miss/turn rules, the hit → prison rule, catch/intercept, the hidden-ball trick (including the check that the server hides the holder from the other team), the secret hand-off, cap placement → win, jumping over a throw, and sprint and stamina.
 * **Moderation** (`tests/moderation.test.ts`): Arabic and English filtering, evasion tricks, threats, personal info, flood and duplicate detection.
-* **Online end-to-end** (`tests/online.test.ts`): starts a real server with a temporary database. Scripted clients register, create and join a room, chat, and play a full server-authoritative match over Socket.IO. Then it checks match persistence, a report with message evidence, and the admin warn, suspend, unban and dismiss actions. A second test covers matchmaking with bot fill.
+* **Online end-to-end** (`tests/online.test.ts`): starts a real server with a temporary database. It checks the synchronized intro, and that one player skipping doesn't start the match while all players skipping does. Scripted clients register, create and join a room, chat, and play a full server-authoritative match over Socket.IO. Then it checks match persistence, a report with message evidence, and the admin warn, suspend, unban and dismiss actions. A second test covers matchmaking with bot fill.
 
 ## 3. Accounts
 
@@ -83,7 +92,25 @@ Local mode (`/local`) needs no account.
    * The rebuilders win when all 7 caps are placed.
    * The defenders win when every rebuilder is in prison, or when the 4-minute chase timer runs out.
 
-### Controls
+### Controls — 3D view (default)
+
+| Action | Desktop | Mobile |
+|---|---|---|
+| Move (relative to the camera) | WASD | Left joystick |
+| Look around | Mouse (click the game to capture the pointer, Esc to release) | Drag on the right half of the screen |
+| Sprint (uses stamina) | Shift | ركض button (hold) |
+| Jump (a flat throw at thigh height can be jumped over) | Space | قفز button |
+| Throw | Hold left click: the arm winds up and the camera moves over the shoulder; release to throw. Power follows how long you hold. **No trajectory line or arrow is ever shown**; you aim with the camera. | رمي button (hold) |
+| Pass to the teammate nearest your aim | E / right click | تمرير button |
+| Hide the ball (with a teammate close by) | Q | خبّي button |
+| Catch (rebuilders) | F or left click | لگف button |
+| Third-person / first-person view | V (or the 🎥 button) | 🎥 button |
+| Watch the next teammate (after elimination) | Tab | — |
+
+Settings (⚙️) include camera mode, mouse/touch sensitivity, invert Y, graphics quality (high/low), mute, and switching to the classic 2D view.
+Two players on one keyboard use the classic 2D view, because a single 3D camera can't follow both.
+
+### Controls — classic 2D view
 
 | Action | Desktop | Local P1 | Local P2 | Mobile |
 |---|---|---|---|---|
@@ -138,6 +165,48 @@ The same engine runs on the server for online play and in the browser for local 
 * If a player disconnects mid-match, a bot takes over their player until they rejoin. Re-opening the room URL restores control.
 * If the host leaves, another human becomes host.
 * Empty rooms are cleaned up.
+
+## 5b. The 3D presentation layer
+
+```
+client/src/game3d/
+├── World3D.ts      # the دربونة street in 3D: brick houses, painted metal doors, شناشيل, coolers, water tanks,
+│                   #   antennas, palms, lamp posts with wires, painted curbs, chalk decals, golden-hour sky/fog/shadows, dust, birds
+├── Kid3D.ts        # jointed kid skeleton plus a layered, blended animation controller
+├── Intro.ts        # the cinematic pre-match intro (timeline + deterministic cap-collapse physics)
+├── CameraRig.ts    # TPP follow / orbit, wall collision, auto-align, over-the-shoulder throw view, FPP, shake, cinematic blend
+├── Game3D.ts       # renders snapshots, turns camera-relative input into game intents, event cameras, end sequence
+├── Game3DView.tsx  # React HUD, cinematic overlays, team cards, touch controls, settings
+├── LobbyStage.tsx  # 3D lineup of both teams in the room lobby
+└── textures.ts / Props3D.ts / Input3D.ts / coords.ts
+```
+
+**Kid3D animation layers.** Every frame the controller blends these layers with cross-faded weights, and joints are spring-damped toward the result, so transitions are smooth:
+* locomotion: idle, walk, run and sprint, with stride, bob, arm swing, and leaning into turns
+* jumping and landing
+* holding the ball and carrying a cap
+* overhand and underarm (rolling) wind-ups, and the release
+* pass, catch, picking up and placing a cap
+* hit reaction, sitting in prison
+* the hidden-ball huddle
+* celebrating and sadness
+* intro gestures: kneeling, reaching, waving, frustration
+* blinking and mood-dependent faces
+
+**Intro.**
+* Server-timed and seeded. Every client plays the same frame from the shared clock, and late joiners jump to the right moment.
+* **Skip** is local. The match starts at the same moment for everyone, or immediately once every human has skipped.
+* The cap collapse is integrated with gravity, bounces and friction from a shared seed.
+
+**Sequence and engine changes.**
+* The server runs `lobby → intro → countdown (team introductions) → playing → finished`.
+* The engine gained sprint with stamina, jumping with height-aware ball collisions, a visible wind-up state, and throw events.
+* The cap stack now stands inside the head square, as in the intro.
+
+**Honest limitations of the 3D layer.**
+* **Characters are procedurally modelled and procedurally animated in code**, not professional rigged meshes with motion capture. Licensed asset stores weren't reachable from the build environment, and the project avoids assets it can't verify. `Kid3D` exposes hand and joint anchors, so it can be swapped for GLTF rigs, for example from Mixamo or Quaternius, if you add them with an appropriate licence.
+* Rendering is real-time WebGL. A device without GPU acceleration falls back to software rendering, which is very slow. Use the "low" graphics setting or the classic 2D view on weak devices.
+* Online play interpolates server snapshots (15 Hz) without client-side prediction. Aim for a latency below about 150 ms.
 
 ## 6. Chat, voice and moderation
 

@@ -17,6 +17,8 @@ import {
   PLAYER_R,
   PRISON,
   SPEED,
+  JUMP,
+  STAMINA,
   SQUARE,
   SQUARES,
   STACK,
@@ -49,9 +51,14 @@ export interface PlayerState {
   connected: boolean;
   x: number;
   y: number;
+  z: number;
+  vz: number;
   vx: number;
   vy: number;
   facing: number;
+  sprinting: boolean;
+  stamina: number;
+  jumpReadyAt: number;
   status: 'active' | 'eliminated';
   carryingCap: number | null;
   catchUntil: number;
@@ -157,9 +164,14 @@ export class Game {
         connected: true,
         x: 0,
         y: 0,
+        z: 0,
+        vz: 0,
         vx: 0,
         vy: 0,
         facing: 0,
+        sprinting: false,
+        stamina: STAMINA.max,
+        jumpReadyAt: 0,
         status: 'active',
         carryingCap: null,
         catchUntil: -1,
@@ -214,7 +226,7 @@ export class Game {
     const prev = this.inputs.get(playerId) ?? ZERO_INPUT;
     const ax = Number.isFinite(input.ax) ? clamp(input.ax as number, -200, 1800) : prev.ax;
     const ay = Number.isFinite(input.ay) ? clamp(input.ay as number, -200, 1100) : prev.ay;
-    this.inputs.set(playerId, { mx, my, ax, ay });
+    this.inputs.set(playerId, { mx, my, ax, ay, sprint: !!input.sprint, charging: !!input.charging });
   }
 
   setBot(playerId: string, isBot: boolean) {
@@ -280,6 +292,8 @@ export class Game {
         return this.hide(p);
       case 'catch':
         return this.catchAttempt(p);
+      case 'jump':
+        return this.jump(p);
       default:
         return { ok: false, error: 'bad action' };
     }
@@ -308,6 +322,7 @@ export class Game {
     this.ball.thrownAt = this.time;
     this.ball.z = 0;
     this.turn.thrown = true;
+    this.events.push({ type: 'throw', playerId: p.id, kind: 'stack' });
     this.totalThrows++;
     p.stats.throws++;
     p.facing = ang;
@@ -349,6 +364,7 @@ export class Game {
     this.ball.airTotal = airTime;
     this.ball.thrownAt = this.time;
     p.facing = Math.atan2(uy, ux);
+    this.events.push({ type: 'throw', playerId: p.id, kind });
     this.sound(kind === 'pass' ? 'swish' : 'throw', p.x, p.y);
   }
 
@@ -408,6 +424,15 @@ export class Game {
     this.events.push({ type: 'hideEnd', holderId: holder });
   }
 
+  private jump(p: PlayerState): ActionResult {
+    if (p.z > 0.5 || p.vz !== 0) return { ok: false, error: 'in the air' };
+    if (this.time < p.jumpReadyAt) return { ok: false, error: 'cooldown' };
+    if (this.phase === 'throwing' && this.turn?.playerId === p.id && !this.turn.thrown) return { ok: false, error: 'throwing' };
+    p.vz = JUMP.velocity;
+    p.jumpReadyAt = this.time + JUMP.cooldown;
+    return { ok: true };
+  }
+
   private catchAttempt(p: PlayerState): ActionResult {
     if (this.phase !== 'chase') return { ok: false, error: 'not in chase' };
     if (p.team !== this.rebuildTeam) return { ok: false, error: 'defenders catch automatically' };
@@ -432,6 +457,16 @@ export class Game {
   private tick(h: number) {
     this.time += h;
     runBots(this, h);
+    for (const p of this.players) {
+      if (p.z > 0 || p.vz > 0) {
+        p.vz -= JUMP.gravity * h;
+        p.z += p.vz * h;
+        if (p.z <= 0) {
+          p.z = 0;
+          p.vz = 0;
+        }
+      }
+    }
     if (this.phase === 'throwing') this.tickThrowing(h);
     else if (this.phase === 'chase') this.tickChase(h);
   }
@@ -526,7 +561,14 @@ export class Game {
         continue;
       }
       const inp = this.inputs.get(p.id) ?? ZERO_INPUT;
-      const sp = p.team === rebuild ? (p.carryingCap !== null ? SPEED.carrying : SPEED.rebuilder) : SPEED.defender;
+      let sp = p.team === rebuild ? (p.carryingCap !== null ? SPEED.carrying : SPEED.rebuilder) : SPEED.defender;
+      const moving = Math.hypot(inp.mx, inp.my) > 0.1;
+      const wants = !!inp.sprint && moving && p.stamina > (p.sprinting ? 0 : STAMINA.minToSprint);
+      p.sprinting = wants;
+      if (wants) {
+        sp *= SPEED.sprintMult;
+        p.stamina = Math.max(0, p.stamina - STAMINA.drain * h);
+      } else p.stamina = Math.min(STAMINA.max, p.stamina + STAMINA.regen * h);
       p.vx = inp.mx * sp;
       p.vy = inp.my * sp;
       p.x = clamp(p.x + p.vx * h, BOUNDS.minX + PLAYER_R, BOUNDS.maxX - PLAYER_R);
@@ -649,10 +691,13 @@ export class Game {
       const prog = 1 - Math.max(0, b.airLeft) / Math.max(0.001, b.airTotal);
       b.z = b.kind === 'pass' ? 0.35 + Math.sin(Math.PI * prog) * 0.65 : 0.3 + Math.sin(Math.PI * prog) * 0.25;
       if (this.bounceInBounds(b, BALL_R, 0.5)) this.sound('bounce', b.x, b.y);
+      const bh = this.ballHeight();
       for (const p of this.players) {
         if (p.status !== 'active') continue;
         if (p.id === b.thrownBy && this.time - b.thrownAt < 0.3) continue;
         if (dist(p.x, p.y, b.x, b.y) > PLAYER_R + BALL_R) continue;
+        // jumping over a flat throw dodges it; a high lob only reaches hands near its ends
+        if (bh < p.z - BALL_R || bh > p.z + JUMP.bodyHeight + 10) continue;
         if (p.team === defend) {
           if (p.id === b.thrownBy) continue;
           this.giveBall(p);
@@ -707,7 +752,7 @@ export class Game {
     let nd = Infinity;
     for (const p of this.activeOf(defend)) {
       const d = dist(p.x, p.y, b.x, b.y);
-      if (d < PLAYER_R + BALL_R + 4 && d < nd) {
+      if (p.z < 25 && d < PLAYER_R + BALL_R + 4 && d < nd) {
         nd = d;
         nearestDef = p;
       }
@@ -719,7 +764,7 @@ export class Game {
     if (this.time - b.lastKickAt > 0.25) {
       for (const p of this.activeOf(rebuild)) {
         const d = dist(p.x, p.y, b.x, b.y);
-        if (d < PLAYER_R + BALL_R) {
+        if (p.z < 20 && d < PLAYER_R + BALL_R) {
           const ux = (b.x - p.x) / Math.max(1, d);
           const uy = (b.y - p.y) / Math.max(1, d);
           b.vx = ux * 380 + p.vx * 0.8;
@@ -732,6 +777,20 @@ export class Game {
         }
       }
     }
+  }
+
+  /** Height of the ball above the ground in world units. */
+  ballHeight() {
+    const b = this.ball;
+    if (b.state === 'held') {
+      const h = this.player(b.holderId);
+      return (h?.z ?? 0) + 34;
+    }
+    if (b.state === 'ground') return BALL_R;
+    const prog = 1 - Math.max(0, b.airLeft) / Math.max(0.001, b.airTotal);
+    if (b.kind === 'pass') return 34 + Math.sin(Math.PI * prog) * JUMP.passArc;
+    // flat, fast throw: released at chest height, dipping slightly
+    return JUMP.attackHeight + 6 - prog * 8 + Math.sin(Math.PI * prog) * 6;
   }
 
   private giveBall(p: PlayerState) {
@@ -766,6 +825,7 @@ export class Game {
     p.prisonSlot = slot;
     p.x = PRISON.x + 36 + (slot % 4) * 72;
     p.y = PRISON.y + 34;
+    p.z = p.vz = 0;
     p.vx = p.vy = 0;
     p.facing = -Math.PI / 2;
     this.events.push({ type: 'hit', victimId: p.id, byId });
@@ -802,8 +862,8 @@ export class Game {
         ? { team: turn.team, playerId: turn.playerId, timeLeft: Math.max(0, this.cfg.turnTime - (this.time - turn.startedAt)), throwsTaken: this.totalThrows }
         : null,
       ball: hiddenFromViewer
-        ? { visible: false, x: 0, y: 0, z: 0, state: 'held', holderId: null, kind: null }
-        : { visible: true, x: b.x, y: b.y, z: b.z, state: b.state, holderId: b.holderId, kind: b.kind },
+        ? { visible: false, x: 0, y: 0, z: 0, h: 0, state: 'held', holderId: null, kind: null }
+        : { visible: true, x: b.x, y: b.y, z: b.z, h: this.ballHeight(), state: b.state, holderId: b.holderId, kind: b.kind },
       caps: this.caps.map((c) => ({ id: c.id, x: c.x, y: c.y, state: c.state, carrierId: c.carrierId, squareId: c.squareId })),
       players: this.players.map((p) => ({
         id: p.id,
@@ -814,8 +874,13 @@ export class Game {
         connected: p.connected,
         x: p.x,
         y: p.y,
+        z: p.z,
         vx: p.vx,
         vy: p.vy,
+        sprinting: p.sprinting,
+        stamina: p.stamina,
+        // winding up gives the thrower away — hidden during the hidden-ball trick
+        charging: !!this.inputs.get(p.id)?.charging && !(hiddenFromViewer && this.hidden.members.includes(p.id)),
         // the holder's facing follows the aim — hide that tell as well
         facing: hiddenFromViewer && this.hidden.members.includes(p.id) ? Math.atan2(p.vy || 0.0001, p.vx || 0.0001) : p.facing,
         status: p.status,

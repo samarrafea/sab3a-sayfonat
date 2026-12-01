@@ -26,13 +26,17 @@ export interface PlayerInput {
   my: number;
   ax: number; // aim point in world coordinates
   ay: number;
+  sprint?: boolean;
+  /** the player is winding up a throw (shown to everyone) */
+  charging?: boolean;
 }
 
 export type GameAction =
   | { type: 'throw'; power: number; ax: number; ay: number }
   | { type: 'pass'; targetId?: string; ax?: number; ay?: number }
   | { type: 'hide' }
-  | { type: 'catch' };
+  | { type: 'catch' }
+  | { type: 'jump' };
 
 export interface GameConfig {
   difficulty: Difficulty;
@@ -60,9 +64,14 @@ export interface PlayerView {
   connected: boolean;
   x: number;
   y: number;
+  /** height above the ground while jumping */
+  z: number;
   vx: number;
   vy: number;
   facing: number;
+  sprinting: boolean;
+  stamina: number;
+  charging: boolean;
   status: 'active' | 'eliminated';
   carryingCap: number | null;
   catching: boolean;
@@ -75,7 +84,9 @@ export interface BallView {
   visible: boolean;
   x: number;
   y: number;
-  z: number; // 0..1 visual height
+  z: number; // 0..1 visual height (2D view)
+  /** real height above ground in world units (3D view) */
+  h: number;
   state: 'held' | 'air' | 'ground';
   holderId: string | null;
   kind: 'stack' | 'attack' | 'pass' | 'kick' | null;
@@ -127,6 +138,7 @@ export type GameEvent =
   | { type: 'hit'; victimId: string; byId: string }
   | { type: 'intercept'; playerId: string }
   | { type: 'catch'; playerId: string; visibleTo?: TeamId }
+  | { type: 'throw'; playerId: string; kind: 'stack' | 'attack' | 'pass' }
   | { type: 'capPicked'; playerId: string; capId: number }
   | { type: 'capPlaced'; playerId: string; capId: number; squareId: number }
   | { type: 'hideStart'; members: string[] }

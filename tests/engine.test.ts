@@ -147,3 +147,46 @@ test('rebuilders place carried caps into empty squares and win', () => {
   assert.equal(g.winner, g.rebuildTeam);
   assert.equal(g.endReason, 'rebuilt');
 });
+
+test('jumping over a flat throw dodges it; sprint is faster and drains stamina', () => {
+  const g = new Game({ difficulty: 'easy' }, players(2, false), 11);
+  g.action(g.turn!.playerId, { type: 'throw', power: 0.5, ax: STACK.x, ay: STACK.y });
+  for (let i = 0; i < 300 && g.phase === 'throwing'; i++) g.step(1 / 60);
+  assert.equal(g.phase, 'chase');
+  const def = g.activeOf(g.defendTeam!);
+  const reb = g.activeOf(g.rebuildTeam!);
+  g.ball.state = 'ground';
+  g.ball.vx = g.ball.vy = 0;
+  def[0].x = g.ball.x;
+  def[0].y = g.ball.y;
+  g.step(1 / 60);
+  for (let i = 0; i < 20; i++) g.step(1 / 60);
+  const victim = reb[0];
+  victim.x = Math.min(def[0].x + 150, 1500);
+  victim.y = def[0].y;
+  def[1].x = 100;
+  def[1].y = 700;
+  g.action(def[0].id, { type: 'throw', power: 0.5, ax: victim.x + 100, ay: victim.y });
+  // jump as the ball is released (~0.15s flight at 820 u/s)
+  assert.equal(g.action(victim.id, { type: 'jump' }).ok, true);
+  assert.equal(g.action(victim.id, { type: 'jump' }).ok, false, 'no double jump');
+  for (let i = 0; i < 40; i++) g.step(1 / 60);
+  assert.equal(victim.status, 'active', 'jumped over the ball');
+  assert.equal(victim.z, 0, 'landed');
+
+  // sprint
+  const r = reb[1];
+  r.x = 300;
+  r.y = 450;
+  g.setInput(r.id, { mx: 1, my: 0, sprint: true });
+  const x0 = r.x;
+  g.step(0.5);
+  const sprintDist = r.x - x0;
+  assert.ok(r.stamina < 100);
+  g.setInput(r.id, { mx: 1, my: 0, sprint: false });
+  const x1 = r.x;
+  g.step(0.5);
+  assert.ok(sprintDist > (r.x - x1) * 1.25, 'sprint is faster');
+  const snap = g.snapshot('all');
+  assert.ok(typeof snap.players[0].z === 'number' && typeof snap.ball.h === 'number');
+});
